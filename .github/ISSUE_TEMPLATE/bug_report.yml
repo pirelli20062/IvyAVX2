@@ -1,0 +1,27 @@
+name: Bug report / Ошибка
+description: Crash, incorrect result or compatibility problem
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / Окружение
+      description: CPU, OS, compiler, DynamoRIO version and patches; Wine/Proton if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction / Воспроизведение
+      description: Exact command, client options, expected and actual behavior, exit code.
+    validations:
+      required: true
+  - type: textarea
+    id: comparison
+    attributes:
+      label: Comparison / Сравнение
+      description: Results natively, under DynamoRIO alone, and with the client, where available.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Журнал
+      description: Attach reviewed A2A_DIAG logs; remove private paths, arguments and environment values.

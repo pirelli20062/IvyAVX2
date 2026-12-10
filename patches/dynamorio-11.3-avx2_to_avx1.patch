@@ -1,0 +1,1177 @@
+diff --git a/core/arch/arch.c b/core/arch/arch.c
+index 7cac9d4..b526f85 100644
+--- a/core/arch/arch.c
++++ b/core/arch/arch.c
+@@ -1177,6 +1177,61 @@ emit_syscall_routines(dcontext_t *dcontext, generated_code_t *code, byte *pc,
+     return pc;
+ }
+ 
++
++#if defined(X86) && defined(X64)
++/* a2a: -rsb_returns table (see mangle.c).  Keys of ~0 never match a target. */
++void
++rsb_thread_init(dcontext_t *dcontext)
++{
++    if (!DYNAMO_OPTION(rsb_returns) || dcontext == NULL ||
++        dcontext == GLOBAL_DCONTEXT || dcontext->local_state == NULL)
++        return;
++    memset((byte *)dcontext->local_state + RSB_TABLE_OFFS, 0xff, RSB_TABLE_SIZE);
++}
++
++/* Forget all entries by invalidating only their keys.  This is safe even while
++ * the thread is stopped in the middle of an rsb sequence (a flush can be
++ * acknowledged from the signal handler): a call site writes the cache pc before
++ * the key, so a key written after this always pairs with a fresh pc.
++ */
++static void
++rsb_clear_keys(dcontext_t *dcontext)
++{
++    reg_t *e = (reg_t *)((byte *)dcontext->local_state + RSB_TABLE_OFFS);
++    uint i;
++    for (i = 0; i < RSB_TABLE_SIZE / sizeof(reg_t); i += 2)
++        ((volatile reg_t *)e)[i] = ~(reg_t)0;
++}
++
++/* Called when a flush is acknowledged for dcontext: cached return points may be
++ * freed after this, so forget all of them.
++ */
++void
++rsb_thread_reset(dcontext_t *dcontext)
++{
++    if (!DYNAMO_OPTION(rsb_returns) || dcontext == NULL ||
++        dcontext == GLOBAL_DCONTEXT || dcontext->local_state == NULL)
++        return;
++    if (dcontext == get_thread_private_dcontext())
++        rsb_clear_keys(dcontext);
++    else /* the target is blocked outside the cache: it clears it itself */
++        *os_rsb_dirty_flag(dcontext) = 1;
++}
++
++/* Called by the thread itself on every dispatch synch point. */
++void
++rsb_thread_check_dirty(dcontext_t *dcontext)
++{
++    if (!DYNAMO_OPTION(rsb_returns) || dcontext == NULL ||
++        dcontext == GLOBAL_DCONTEXT || dcontext->local_state == NULL)
++        return;
++    if (*os_rsb_dirty_flag(dcontext) != 0) {
++        *os_rsb_dirty_flag(dcontext) = 0;
++        rsb_clear_keys(dcontext);
++    }
++}
++#endif
++
+ void
+ arch_thread_init(dcontext_t *dcontext)
+ {
+diff --git a/core/arch/arch_exports.h b/core/arch/arch_exports.h
+index 3c17f6f..b15e739 100644
+--- a/core/arch/arch_exports.h
++++ b/core/arch/arch_exports.h
+@@ -254,6 +254,50 @@ typedef struct _local_state_extended_t {
+ #define IBL_TARGET_REG SCRATCH_REG2
+ #define IBL_TARGET_SLOT TLS_REG2_SLOT
+ #define TLS_DCONTEXT_SLOT ((ushort)offsetof(spill_state_t, dcontext))
++#if defined(X86) && defined(X64)
++/* a2a: -rsb_returns.  The TLS segment is extended by a 128K table directly after
++ * its first page; the scratch slot lives at the end of os_local_state_t (the asm
++ * code hardcodes the offsets of the fields before it).
++ */
++#    define RSB_TABLE_OFFS ((ushort)PAGE_SIZE)
++#    define RSB_TABLE_SIZE (128 * 1024)
++#    define TLS_SEGMENT_SIZE() \
++        (PAGE_SIZE + (DYNAMO_OPTION(rsb_returns) ? RSB_TABLE_SIZE : 0))
++ushort
++os_rsb_tmp_offs(void);
++#    define TLS_RSB_TMP_SLOT os_rsb_tmp_offs()
++ushort
++os_rsb_tmp2_offs(void);
++#    define TLS_RSB_TMP2_SLOT os_rsb_tmp2_offs()
++/* Role notes on -rsb_returns instrs, for state translation. */
++#    define RSB_NOTE_MAGIC 0xa2a50000
++enum {
++    RSB_C_CALL = 1,     /* call after: pre-call state */
++    RSB_C_RETPT,        /* ret_point jmp: post-ret state at its target */
++    RSB_C_SP8,          /* pre-call, xsp += 8 */
++    RSB_C_SP8_DX,       /* pre-call, xsp += 8, xdx from TMP */
++    RSB_C_SP0_DX_AX,    /* pre-call, xdx from TMP, xax from TMP2 */
++    RSB_C_SP8_DX_AX,    /* pre-call, xsp += 8, xdx from TMP, xax from TMP2 */
++    RSB_C_LAST,         /* pre-call, xsp += 8, xdx from TMP; next instr: xsp += 8 */
++    RSB_C_LAST_IND,     /* same; next instr also restores xcx from its slot */
++    RSB_R_PRE,          /* pre-ret: xsp -= 8, xcx from slot */
++    RSB_R_PRE_DX,       /* pre-ret: xsp -= 8, xcx from slot, xdx from TMP */
++    RSB_R_POST_SP0,     /* post-ret at xdx: xcx from slot, xdx from TMP */
++    RSB_R_POST_SP8,     /* post-ret at xdx: xsp += 8, xcx from slot, xdx from TMP */
++    RSB_R_LAST,         /* post-ret at table key: xsp += 8; next instr: pre-ret */
++};
++bool
++rsb_recreate_state(dcontext_t *tdcontext, instrlist_t *ilist, byte *start_cache,
++                   priv_mcontext_t *mc, bool just_pc);
++void
++rsb_thread_init(dcontext_t *dcontext);
++void
++rsb_thread_reset(dcontext_t *dcontext);
++void
++rsb_thread_check_dirty(dcontext_t *dcontext);
++reg_t *
++os_rsb_dirty_flag(dcontext_t *dcontext);
++#endif
+ #ifdef AARCHXX
+ #    define TLS_FCACHE_RETURN_SLOT ((ushort)offsetof(spill_state_t, fcache_return))
+ #    define TLS_LDSTEX_ADDR_SLOT ((ushort)offsetof(spill_state_t, ldstex_addr))
+diff --git a/core/arch/emit_utils_shared.c b/core/arch/emit_utils_shared.c
+index e155c2f..9e29dfa 100644
+--- a/core/arch/emit_utils_shared.c
++++ b/core/arch/emit_utils_shared.c
+@@ -987,7 +987,10 @@ relocate_patch_list(dcontext_t *dcontext, patch_list_t *patch, instrlist_t *ilis
+ 
+     /* go through the instructions and "relocate" by indirectly using XDI */
+     for (inst = instrlist_first(ilist); inst; inst = instr_get_next(inst)) {
+-        if (cur < patch->num_relocations && inst == patch->entry[cur].where.instr) {
++        /* avx2_to_avx1 patch: several markers may name the same instruction
++         * (-unsafe_ignore_eflags makes the trace-cmp entries coincide with the
++         * regular ones) */
++        while (cur < patch->num_relocations && inst == patch->entry[cur].where.instr) {
+             ASSERT(!TEST(PATCH_OFFSET_VALID, patch->entry[cur].patch_flags));
+ 
+             if (!TEST(PATCH_MARKER, patch->entry[cur].patch_flags)) {
+@@ -1061,7 +1064,6 @@ encode_with_patch_list(dcontext_t *dcontext, patch_list_t *patch, instrlist_t *i
+     cur = 0;
+     /* after instruction list is assembled we collect the offsets */
+     for (inst = instrlist_first(ilist); inst; inst = instr_get_next(inst)) {
+-        short offset_in_instr = patch->entry[cur].instr_offset;
+         byte *nxt_writable_pc =
+             instr_encode_to_copy(dcontext, inst, vmcode_get_writable_addr(pc), pc);
+         byte *nxt_pc = vmcode_get_executable_addr(nxt_writable_pc);
+@@ -1069,7 +1071,11 @@ encode_with_patch_list(dcontext_t *dcontext, patch_list_t *patch, instrlist_t *i
+         len = (int)(nxt_pc - pc);
+         pc = nxt_pc;
+ 
+-        if (cur < patch->num_relocations && inst == patch->entry[cur].where.instr) {
++        /* avx2_to_avx1 patch: several markers may name the same instruction
++         * (-unsafe_ignore_eflags makes the trace-cmp entries coincide with the
++         * regular ones) */
++        while (cur < patch->num_relocations && inst == patch->entry[cur].where.instr) {
++            short offset_in_instr = patch->entry[cur].instr_offset;
+             ASSERT(!TEST(PATCH_OFFSET_VALID, patch->entry[cur].patch_flags));
+ 
+             /* support positive offsets from beginning and negative -
+diff --git a/core/arch/interp.c b/core/arch/interp.c
+index 48f2e05..6f73deb 100644
+--- a/core/arch/interp.c
++++ b/core/arch/interp.c
+@@ -4346,8 +4346,8 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
+     if (TEST(FRAG_DYNGEN, bb->flags))
+         bb->flags |= FRAG_CANNOT_BE_TRACE;
+ #endif
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_prefix)
+-            IF_X64(|| !INTERNAL_OPTION(unsafe_ignore_eflags_trace))) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_prefix)
++            IF_X64(|| !DYNAMO_OPTION(unsafe_ignore_eflags_trace))) {
+         bb->flags |= instr_eflags_to_fragment_eflags(bb->eflags);
+         if (TEST(FRAG_WRITES_EFLAGS_OF, bb->flags)) {
+             LOG(THREAD, LOG_INTERP, 4, "fragment writes OF prior to reading it!\n");
+@@ -5773,7 +5773,7 @@ mangle_x64_ib_in_trace(dcontext_t *dcontext, instrlist_t *trace, instr_t *target
+     /* saving in the trace and restoring in ibl means that
+      * -unsafe_ignore_eflags_{trace,ibl} must be equivalent
+      */
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+         if (X64_MODE_DC(dcontext) || !DYNAMO_OPTION(x86_to_x64_ibl_opt)) {
+             added_size += tracelist_add(
+                 dcontext, trace, targeter,
+@@ -5810,6 +5810,16 @@ mangle_x64_ib_in_trace(dcontext_t *dcontext, instrlist_t *trace, instr_t *target
+                              (X64_MODE_DC(dcontext) || !DYNAMO_OPTION(x86_to_x64_ibl_opt))
+                                  ? opnd_create_reg(REG_XAX)
+                                  : opnd_create_reg(REG_R10)));
++        /* avx2_to_avx1 patch: the IBL routine does not restore xax when it
++         * skips the eflags save, so put the app value back before the jne
++         * (mov leaves the flags of the cmp alone). */
++        if (X64_MODE_DC(dcontext) || !DYNAMO_OPTION(x86_to_x64_ibl_opt)) {
++            added_size += tracelist_add(
++                dcontext, trace, targeter,
++                INSTR_CREATE_mov_ld(
++                    dcontext, opnd_create_reg(REG_XAX),
++                    opnd_create_tls_slot(os_tls_offset(PREFIX_XAX_SPILL_SLOT))));
++        }
+     }
+     /* change jmp into jne to trace cmp entry of ibl routine (special entry
+      * that is after the eflags save) */
+@@ -6042,7 +6052,7 @@ mangle_indirect_branch_in_trace(dcontext_t *dcontext, instrlist_t *trace,
+      * on 64-bit we use (PR 245832):
+      *       mov xax, xax-tls-spill-slot
+      *       mov $staytarget, xax
+-     *       if !INTERNAL_OPTION(unsafe_ignore_eflags_{trace,ibl})
++     *       if !DYNAMO_OPTION(unsafe_ignore_eflags_{trace,ibl})
+      *         mov xax, xbx-tls-spill-slot
+      *         lahf
+      *         seto al
+@@ -6114,7 +6124,7 @@ mangle_indirect_branch_in_trace(dcontext_t *dcontext, instrlist_t *trace,
+         added_size += mangle_x64_ib_in_trace(dcontext, trace, targeter, next_tag);
+     } else {
+ #    endif
+-        if (!INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++        if (!DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+             /* if equal follow to the next instruction after the exit CTI */
+             added_size +=
+                 insert_transparent_comparison(dcontext, trace, targeter, next_tag);
+@@ -6169,7 +6179,7 @@ mangle_indirect_branch_in_trace(dcontext_t *dcontext, instrlist_t *trace,
+     if (X64_CACHE_MODE_DC(dcontext)) {
+         LOG(THREAD, LOG_INTERP, 4, "next_flags for post-ibl-cmp: 0x%x\n", next_flags);
+         if (!TEST(FRAG_WRITES_EFLAGS_6, next_flags) &&
+-            !INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++            !DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+             if (!TEST(FRAG_WRITES_EFLAGS_OF, next_flags) && /* OF was saved */
+                 !INTERNAL_OPTION(unsafe_ignore_overflow)) {
+                 /* restore OF using add that overflows if OF was on when we did seto */
+diff --git a/core/arch/x86/emit_utils.c b/core/arch/x86/emit_utils.c
+index c4b541f..40d5623 100644
+--- a/core/arch/x86/emit_utils.c
++++ b/core/arch/x86/emit_utils.c
+@@ -769,7 +769,7 @@ link_indirect_exit_arch(dcontext_t *dcontext, fragment_t *f, linkstub_t *l,
+         if (*pc == JNE_OPCODE_1) {
+             ASSERT(TEST(FRAG_IS_TRACE, f->flags));
+ #ifndef X64
+-            ASSERT(INTERNAL_OPTION(unsafe_ignore_eflags_trace));
++            ASSERT(DYNAMO_OPTION(unsafe_ignore_eflags_trace));
+ #endif
+             /* FIXME: share this code w/ common path below: 1 opcode byte vs 2 */
+             /* get absolute address of target */
+@@ -801,7 +801,7 @@ indirect_linkstub_stub_pc(dcontext_t *dcontext, fragment_t *f, linkstub_t *l)
+     if (*cti == JNE_OPCODE_1) {
+         ASSERT(TEST(FRAG_IS_TRACE, f->flags));
+ #ifndef X64
+-        ASSERT(INTERNAL_OPTION(unsafe_ignore_eflags_trace));
++        ASSERT(DYNAMO_OPTION(unsafe_ignore_eflags_trace));
+ #endif
+         stub = (cache_pc)PC_RELATIVE_TARGET(cti + 2 /*opcode bytes*/);
+     } else {
+@@ -896,7 +896,7 @@ unlink_indirect_exit(dcontext_t *dcontext, fragment_t *f, linkstub_t *l)
+             if (*pc == JNE_OPCODE_1) {
+                 ASSERT(TEST(FRAG_IS_TRACE, f->flags));
+ #ifndef X64
+-                ASSERT(INTERNAL_OPTION(unsafe_ignore_eflags_trace));
++                ASSERT(DYNAMO_OPTION(unsafe_ignore_eflags_trace));
+ #endif
+                 pc++; /* 2-byte opcode, skip 1st here */
+             } else
+@@ -1017,12 +1017,12 @@ fragment_ibt_prefix_size(uint flags)
+     bool use_eflags_restore = TEST(FRAG_IS_TRACE, flags)
+         ? !DYNAMO_OPTION(trace_single_restore_prefix)
+         : !DYNAMO_OPTION(bb_single_restore_prefix);
+-    /* The common case is !INTERNAL_OPTION(unsafe_ignore_eflags*) so
++    /* The common case is !DYNAMO_OPTION(unsafe_ignore_eflags*) so
+      * PREFIX_BASE(flags) is defined accordingly, and we subtract from it to
+      * get the correct value when the option is on.
+      */
+-    if (INTERNAL_OPTION(unsafe_ignore_eflags_prefix)) {
+-        if (INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) {
++    if (DYNAMO_OPTION(unsafe_ignore_eflags_prefix)) {
++        if (DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) {
+             ASSERT(PREFIX_BASE(flags) - RESTORE_XAX_PREFIX(flags) >= 0);
+             return PREFIX_BASE(flags) - RESTORE_XAX_PREFIX(flags);
+         } else {
+@@ -1101,10 +1101,10 @@ insert_fragment_prefix(dcontext_t *dcontext, fragment_t *f)
+     ASSERT(f->prefix_size == 0); /* shouldn't be any prefixes yet */
+ 
+     if (use_ibt_prefix(f->flags)) {
+-        if ((!INTERNAL_OPTION(unsafe_ignore_eflags_prefix) ||
+-             !INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) &&
++        if ((!DYNAMO_OPTION(unsafe_ignore_eflags_prefix) ||
++             !DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) &&
+             insert_eflags_xax_restore) {
+-            if (!INTERNAL_OPTION(unsafe_ignore_eflags_prefix) &&
++            if (!DYNAMO_OPTION(unsafe_ignore_eflags_prefix) &&
+                 !TEST(FRAG_WRITES_EFLAGS_6, f->flags)) {
+                 if (!TEST(FRAG_WRITES_EFLAGS_OF, f->flags) &&
+                     !INTERNAL_OPTION(unsafe_ignore_overflow)) {
+@@ -1886,7 +1886,7 @@ append_ibl_head(dcontext_t *dcontext, instrlist_t *ilist, ibl_code_t *ibl_code,
+         insert_shared_get_dcontext(dcontext, ilist, NULL, true /* save xdi to scratch */);
+     }
+ #endif
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) {
+         /* There are ways to generate IBL that doesn't touch the EFLAGS -- see
+          * case 7169. We're not using any of those techniques, so we save the
+          * flags.
+@@ -2127,7 +2127,7 @@ append_ibl_head(dcontext_t *dcontext, instrlist_t *ilist, ibl_code_t *ibl_code,
+ /* create the inlined ibl exit stub template
+  *
+ hit path (shared_syscall remains as before):
+-  if (!INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) {
++  if (!DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) {
+   | 5   movl  %eax,eax_OFFSET
+   | 1   lahf
+   | 3   seto  %al
+@@ -2626,11 +2626,15 @@ emit_indirect_branch_lookup(dcontext_t *dcontext, generated_code_t *code, byte *
+ #ifdef X64
+     if (IS_IBL_TRACE(ibl_code->source_fragment_type) &&
+         !GENCODE_IS_X86(code->gencode_mode)) {
+-        if (INTERNAL_OPTION(unsafe_ignore_eflags_trace)) { /*==unsafe_ignore_eflags_ibl */
+-            /* trace_cmp link and unlink entries are identical to regular */
+-            add_patch_marker(patch, unlinked, PATCH_ASSEMBLE_ABSOLUTE,
+-                             0 /* beginning of instruction */,
+-                             (ptr_uint_t *)&ibl_code->trace_cmp_unlinked);
++        if (DYNAMO_OPTION(unsafe_ignore_eflags_trace)) { /*==unsafe_ignore_eflags_ibl */
++            /* trace_cmp link and unlink entries are identical to regular.
++             * avx2_to_avx1 patch: the marker is added where "unlinked" is
++             * appended below, so that the patch list stays in ilist order. */
++            if (inline_ibl_head) {
++                add_patch_marker(patch, unlinked, PATCH_ASSEMBLE_ABSOLUTE,
++                                 0 /* beginning of instruction */,
++                                 (ptr_uint_t *)&ibl_code->trace_cmp_unlinked);
++            }
+         } else if (inline_ibl_head) {
+             /* For inlining we can't reuse the eflags restore below, so
+              * we insert our own
+@@ -2725,7 +2729,7 @@ emit_indirect_branch_lookup(dcontext_t *dcontext, generated_code_t *code, byte *
+         } else {
+             APP(&ilist, RESTORE_FROM_TLS(dcontext, SCRATCH_REG1, DIRECT_STUB_SPILL_SLOT));
+         }
+-        if (!INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) {
++        if (!DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) {
+             /* save flags so we can re-use miss path below */
+             insert_save_eflags(dcontext, &ilist, NULL, 0, IBL_EFLAGS_IN_TLS(),
+                                absolute _IF_X64(x86_to_x64_ibl_opt));
+@@ -2778,11 +2782,20 @@ emit_indirect_branch_lookup(dcontext_t *dcontext, generated_code_t *code, byte *
+     /* for inlining we must restore flags prior to xbx restore: but when not
+      * inlining we reverse them so that trace_cmp entry can come in at the restore */
+     if (inline_ibl_head) {
+-        if (!INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) {
++        if (!DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) {
+             /* restore flags + xax (which we only need so save below works) */
+             insert_restore_eflags(dcontext, &ilist, NULL, 0, IBL_EFLAGS_IN_TLS(),
+                                   absolute _IF_X64(x86_to_x64_ibl_opt));
+         }
++#ifdef X64
++        if (IS_IBL_TRACE(ibl_code->source_fragment_type) &&
++            !GENCODE_IS_X86(code->gencode_mode) &&
++            DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
++            add_patch_marker(patch, unlinked, PATCH_ASSEMBLE_ABSOLUTE,
++                             0 /* beginning of instruction */,
++                             (ptr_uint_t *)&ibl_code->trace_cmp_unlinked);
++        }
++#endif
+         APP(&ilist, unlinked);
+     }
+     if (DYNAMO_OPTION(indirect_stubs)) {
+@@ -2817,7 +2830,7 @@ emit_indirect_branch_lookup(dcontext_t *dcontext, generated_code_t *code, byte *
+ #ifdef X64
+         if (IS_IBL_TRACE(ibl_code->source_fragment_type) &&
+             !GENCODE_IS_X86(code->gencode_mode) &&
+-            !INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++            !DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+             instr_t *trace_cmp_unlinked = INSTR_CREATE_label(dcontext);
+             APP(&ilist, trace_cmp_unlinked);
+             add_patch_marker(patch, trace_cmp_unlinked, PATCH_ASSEMBLE_ABSOLUTE,
+@@ -2825,11 +2838,20 @@ emit_indirect_branch_lookup(dcontext_t *dcontext, generated_code_t *code, byte *
+                              (ptr_uint_t *)&ibl_code->trace_cmp_unlinked);
+         }
+ #endif
+-        if (!INTERNAL_OPTION(unsafe_ignore_eflags_ibl)) {
++        if (!DYNAMO_OPTION(unsafe_ignore_eflags_ibl)) {
+             /* restore flags + xax (which we only need so save below works) */
+             insert_restore_eflags(dcontext, &ilist, NULL, 0, IBL_EFLAGS_IN_TLS(),
+                                   absolute _IF_X64(x86_to_x64_ibl_opt));
+         }
++#ifdef X64
++        if (IS_IBL_TRACE(ibl_code->source_fragment_type) &&
++            !GENCODE_IS_X86(code->gencode_mode) &&
++            DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
++            add_patch_marker(patch, unlinked, PATCH_ASSEMBLE_ABSOLUTE,
++                             0 /* beginning of instruction */,
++                             (ptr_uint_t *)&ibl_code->trace_cmp_unlinked);
++        }
++#endif
+         APP(&ilist, unlinked);
+     }
+ 
+diff --git a/core/arch/x86/mangle.c b/core/arch/x86/mangle.c
+index 8964afd..fea0f4d 100644
+--- a/core/arch/x86/mangle.c
++++ b/core/arch/x86/mangle.c
+@@ -1277,6 +1277,161 @@ mangle_far_direct_helper(dcontext_t *dcontext, instrlist_t *ilist, instr_t *inst
+  * DIRECT CALL
+  * Returns new next_instr
+  */
++
++#ifdef X64
++/***************************************************************************
++ * a2a: -rsb_returns.  Each translated call additionally pushes {cache return
++ * point, app return address} onto a per-thread shadow stack via a real call
++ * (filling the hardware RSB).  A translated ret compares its app target with the
++ * shadow top's key and, on a match, executes a real ret (predicted by the RSB)
++ * to the cache return point, which continues with a direct exit to the app
++ * return address.  Mismatches take the normal IBL path.  Everything is
++ * flag-neutral.  The stack is reset whenever the thread acknowledges a flush.
++ */
++static bool
++rsb_applicable(dcontext_t *dcontext, uint flags)
++{
++    return DYNAMO_OPTION(rsb_returns) && X64_MODE_DC(dcontext) &&
++        TEST(FRAG_SHARED, flags) && !TEST(FRAG_SELFMOD_SANDBOXED, flags) &&
++        !TEST(FRAG_IS_TRACE, flags) && !TEST(FRAG_COARSE_GRAIN, flags) &&
++        !TEST(FRAG_TEMP_PRIVATE, flags);
++}
++
++/* Table entry for app xsp value X (the xsp before the call's push == after the
++ * ret's pop): gs:[RSB_TABLE + (X & 0xffff) * 2] = {key = app retaddr, cache pc}.
++ */
++static opnd_t
++rsb_entry(reg_id_t idx, int field, opnd_size_t sz)
++{
++    return opnd_create_far_base_disp(SEG_TLS, REG_NULL, idx, 2,
++                                     os_tls_offset(RSB_TABLE_OFFS) + field, sz);
++}
++
++static instr_t *
++rsb_tag(instr_t *in, int role)
++{
++    instr_set_note(in, (void *)(ptr_uint_t)(RSB_NOTE_MAGIC | role));
++    return in;
++}
++
++static void
++rsb_insert_call(dcontext_t *dcontext, instrlist_t *ilist, instr_t *where,
++                ptr_uint_t retaddr, bool indirect)
++{
++    /* Replaces the app retaddr push (which DR does with two 32-bit stores; a
++     * single 64-bit store lets the ret's load be store-forwarded):
++     *     call  after                    # real call: RSB entry = ret_point
++     *   ret_point:                       # reached by a matching translated ret
++     *     jmp   <retaddr>                # direct exit
++     *   after:
++     *     mov   %rdx -> RSB_TMP ; mov %rax -> RSB_TMP2
++     *     lea   8(%rsp) -> %rdx ; movzx %dx -> %edx
++     *     pop   entry.pc                 # ret_point
++     *     mov   $retaddr -> %rax
++     *     mov   %rax -> entry.key
++     *     push  %rax                     # the app's return address
++     *     mov   RSB_TMP2 -> %rax ; mov RSB_TMP -> %rdx
++     * Every instr carries a role note used by rsb_recreate_state() (translate.c).
++     */
++    instr_t *after = INSTR_CREATE_label(dcontext);
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_call(dcontext, opnd_create_instr(after)), RSB_C_CALL));
++    instrlist_preinsert(
++        ilist, where,
++        rsb_tag(INSTR_CREATE_jmp(dcontext, opnd_create_pc((app_pc)retaddr)), RSB_C_RETPT));
++    PRE(ilist, where, after);
++    PRE(ilist, where, rsb_tag(SAVE_TO_TLS(dcontext, REG_XDX, TLS_RSB_TMP_SLOT), RSB_C_SP8));
++    PRE(ilist, where,
++        rsb_tag(SAVE_TO_TLS(dcontext, REG_XAX, TLS_RSB_TMP2_SLOT), RSB_C_SP8_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_lea(dcontext, opnd_create_reg(REG_XDX),
++                                 opnd_create_base_disp(REG_XSP, REG_NULL, 0, 8, OPSZ_lea)),
++                RSB_C_SP8_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_movzx(dcontext, opnd_create_reg(REG_EDX),
++                                   opnd_create_reg(REG_DX)),
++                RSB_C_SP8_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_pop(dcontext, rsb_entry(REG_XDX, 8, OPSZ_8)), RSB_C_SP8_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_mov_imm(dcontext, opnd_create_reg(REG_XAX),
++                                     OPND_CREATE_INTPTR(retaddr)),
++                RSB_C_SP0_DX_AX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_mov_st(dcontext, rsb_entry(REG_XDX, 0, OPSZ_8),
++                                    opnd_create_reg(REG_XAX)),
++                RSB_C_SP0_DX_AX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_push(dcontext, opnd_create_reg(REG_XAX)), RSB_C_SP0_DX_AX));
++    PRE(ilist, where,
++        rsb_tag(RESTORE_FROM_TLS(dcontext, REG_XAX, TLS_RSB_TMP2_SLOT), RSB_C_SP8_DX_AX));
++    PRE(ilist, where,
++        rsb_tag(RESTORE_FROM_TLS(dcontext, REG_XDX, TLS_RSB_TMP_SLOT),
++                indirect ? RSB_C_LAST_IND : RSB_C_LAST));
++}
++
++/* At entry: xcx = app target (already popped), app xcx in MANGLE_XCX_SPILL_SLOT,
++ * xsp = app xsp after the ret.  Only for plain "ret" (no immediate).
++ * Any entry whose key equals the target holds a cache pc that does "jmp target",
++ * so entries never need popping; stale cache pcs are prevented by clearing the
++ * table whenever the thread acknowledges a flush.
++ */
++static void
++rsb_insert_ret(dcontext_t *dcontext, instrlist_t *ilist, instr_t *where)
++{
++    instr_t *match = INSTR_CREATE_label(dcontext);
++    instr_t *slow = INSTR_CREATE_label(dcontext);
++    opnd_t rcx = opnd_create_reg(REG_XCX), rdx = opnd_create_reg(REG_XDX);
++    /* Pending signals: see rsb_disable_fast_ret() in signal.c, which relies on the
++     * exact "xchg %rdx,%rcx; jrcxz match; mov %rdx,%rcx" encoding below.
++     */
++    PRE(ilist, where, rsb_tag(SAVE_TO_TLS(dcontext, REG_XDX, TLS_RSB_TMP_SLOT), RSB_R_PRE));
++    /* rdx = target - key, flag-free */
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_mov_ld(dcontext, rdx, opnd_create_reg(REG_XSP)),
++                RSB_R_PRE_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_movzx(dcontext, opnd_create_reg(REG_EDX),
++                                   opnd_create_reg(REG_DX)),
++                RSB_R_PRE_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_mov_ld(dcontext, rdx, rsb_entry(REG_XDX, 0, OPSZ_8)),
++                RSB_R_PRE_DX));
++    PRE(ilist, where, rsb_tag(INSTR_CREATE_not(dcontext, rdx), RSB_R_PRE_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_lea(dcontext, rdx,
++                                 opnd_create_base_disp(REG_XCX, REG_XDX, 1, 1, OPSZ_lea)),
++                RSB_R_PRE_DX));
++    PRE(ilist, where, rsb_tag(INSTR_CREATE_xchg(dcontext, rdx, rcx), RSB_R_PRE_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_jecxz(dcontext, opnd_create_instr(match)), RSB_R_PRE_DX));
++    PRE(ilist, where, rsb_tag(INSTR_CREATE_mov_ld(dcontext, rcx, rdx), RSB_R_PRE_DX));
++    PRE(ilist, where,
++        rsb_tag(RESTORE_FROM_TLS(dcontext, REG_XDX, TLS_RSB_TMP_SLOT), RSB_R_PRE_DX));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_jmp(dcontext, opnd_create_instr(slow)), RSB_R_PRE));
++    PRE(ilist, where, match);
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_mov_ld(dcontext, rcx, opnd_create_reg(REG_XSP)),
++                RSB_R_POST_SP0));
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_movzx(dcontext, opnd_create_reg(REG_ECX),
++                                   opnd_create_reg(REG_CX)),
++                RSB_R_POST_SP0));
++    /* Put the cache return point where the app retaddr was and really return. */
++    PRE(ilist, where,
++        rsb_tag(INSTR_CREATE_push(dcontext, rsb_entry(REG_XCX, 8, OPSZ_8)),
++                RSB_R_POST_SP0));
++    PRE(ilist, where,
++        rsb_tag(RESTORE_FROM_TLS(dcontext, REG_XCX, MANGLE_XCX_SPILL_SLOT),
++                RSB_R_POST_SP8));
++    PRE(ilist, where,
++        rsb_tag(RESTORE_FROM_TLS(dcontext, REG_XDX, TLS_RSB_TMP_SLOT), RSB_R_POST_SP8));
++    PRE(ilist, where, rsb_tag(INSTR_CREATE_ret(dcontext), RSB_R_LAST));
++    PRE(ilist, where, slow);
++}
++#endif
++
+ instr_t *
+ mangle_direct_call(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
+                    instr_t *next_instr, bool mangle_calls, uint flags)
+@@ -1339,8 +1494,14 @@ mangle_direct_call(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
+         insert_push_cs(dcontext, ilist, instr, 0, pushsz);
+     }
+ 
+-    /* convert a direct call to a push of the return address */
+-    insert_push_retaddr(dcontext, ilist, instr, retaddr, pushsz);
++#ifdef X64
++    if (instr_get_opcode(instr) == OP_call && pushsz == OPSZ_8 &&
++        rsb_applicable(dcontext, flags))
++        rsb_insert_call(dcontext, ilist, instr, retaddr, false);
++    else
++#endif
++        /* convert a direct call to a push of the return address */
++        insert_push_retaddr(dcontext, ilist, instr, retaddr, pushsz);
+ 
+     /* remove the call */
+     instrlist_remove(ilist, instr);
+@@ -1563,7 +1724,13 @@ mangle_indirect_call(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
+          * though we do go ahead and push cs, we won't pop into cs
+          */
+     }
+-    insert_push_retaddr(dcontext, ilist, next_instr, retaddr, pushsz);
++#ifdef X64
++    if (instr_get_opcode(instr) == OP_call_ind && pushsz == OPSZ_8 && next_instr != NULL &&
++        rsb_applicable(dcontext, flags))
++        rsb_insert_call(dcontext, ilist, next_instr, retaddr, true);
++    else
++#endif
++        insert_push_retaddr(dcontext, ilist, next_instr, retaddr, pushsz);
+ 
+     /* save away xcx so that we can use it */
+     /* (it's restored in x86.s (indirect_branch_lookup) */
+@@ -1836,6 +2003,13 @@ mangle_return(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
+ #endif
+     }
+ 
++#ifdef X64
++    if (instr_get_opcode(instr) == OP_ret && retsz == OPSZ_8 && next_instr != NULL &&
++        instr_num_srcs(instr) > 0 && !opnd_is_immed_int(instr_get_src(instr, 0)) &&
++        !TEST(INSTR_CLOBBER_RETADDR, instr->flags) && rsb_applicable(dcontext, flags))
++        rsb_insert_ret(dcontext, ilist, next_instr);
++#endif
++
+     /* remove the ret */
+     instrlist_remove(ilist, instr);
+     instr_destroy(dcontext, instr);
+diff --git a/core/arch/x86/optimize.c b/core/arch/x86/optimize.c
+index f66b785..92c916a 100644
+--- a/core/arch/x86/optimize.c
++++ b/core/arch/x86/optimize.c
+@@ -1745,7 +1745,7 @@ do_forward_check_eflags(instr_t *inst, uint eflags, uint eflags_valid,
+                 inst = next_inst;
+                 next_inst = instr_get_next(inst);
+             } else {
+-                if (INTERNAL_OPTION(unsafe_ignore_eflags_trace) &&
++                if (DYNAMO_OPTION(unsafe_ignore_eflags_trace) &&
+                     instr_get_opcode(inst) == OP_jecxz)
+                     return true;
+                 LOG(THREAD, LOG_OPTS, 3, "forward eflags check failed (1)\n");
+@@ -3558,7 +3558,7 @@ remove_return_no_save_eflags(dcontext_t *dcontext, instrlist_t *trace, instr_t *
+ static instr_t *
+ remove_return(dcontext_t *dcontext, instrlist_t *trace, instr_t *inst)
+ {
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+         instr_t *inst2;
+         int to_pop = 4;
+         opnd_t replacement;
+@@ -3674,7 +3674,7 @@ static bool
+ is_return(dcontext_t *dcontext, instr_t *inst)
+ {
+     instr_t *pop = instr_get_next(inst);
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+         instr_t *lea, *jecxz;
+         if (pop == NULL)
+             return false;
+@@ -3716,7 +3716,7 @@ is_return(dcontext_t *dcontext, instr_t *inst)
+ static bool
+ check_return(dcontext_t *dcontext, instr_t *inst, instr_t *push)
+ {
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_trace)) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_trace)) {
+         instr_t *lea = instr_get_next(inst);
+         opnd_t check;
+         if (instr_get_opcode(lea) != OP_lea)
+diff --git a/core/dispatch.c b/core/dispatch.c
+index 067482b..db166b8 100644
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -544,6 +544,12 @@ enter_fcache(dcontext_t *dcontext, fcache_enter_func_t entry, cache_pc pc)
+      */
+     ASSERT_OWN_NO_LOCKS();
+     ASSERT(dcontext->try_except.try_except_state == NULL);
++#if defined(X86) && defined(X64)
++    /* a2a: a flush acknowledged on our behalf (e.g. while at a syscall) may have
++     * freed cached return points.
++     */
++    rsb_thread_check_dirty(dcontext);
++#endif
+ 
+     /* prepare to enter fcache */
+     LOG(THREAD, LOG_DISPATCH, 4, "fcache_enter = " PFX ", target = " PFX "\n", entry, pc);
+diff --git a/core/dynamo.c b/core/dynamo.c
+index 1f0734d..3654155 100644
+--- a/core/dynamo.c
++++ b/core/dynamo.c
+@@ -2381,6 +2381,9 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
+ #endif
+     os_thread_init(dcontext, os_data);
+     arch_thread_init(dcontext);
++#if defined(X86) && defined(X64)
++    rsb_thread_init(dcontext);
++#endif
+     synch_thread_init(dcontext);
+ 
+     if (!DYNAMO_OPTION(thin_client))
+diff --git a/core/fragment.c b/core/fragment.c
+index fdd6973..40ec322 100644
+--- a/core/fragment.c
++++ b/core/fragment.c
+@@ -5380,6 +5380,9 @@ set_flushtime_last_update(dcontext_t *dcontext, uint val)
+ {
+     per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
+     pt->flushtime_last_update = val;
++#if defined(X86) && defined(X64)
++    rsb_thread_reset(dcontext);
++#endif
+ }
+ 
+ void
+@@ -5407,6 +5410,9 @@ check_flush_queue(dcontext_t *dcontext, fragment_t *was_I_flushed)
+     per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
+     bool not_flushed = true;
+     ASSERT_OWN_MUTEX(true, &pt->linking_lock);
++#if defined(X86) && defined(X64)
++    rsb_thread_check_dirty(dcontext);
++#endif
+     /* first check private queue and act on pending deletions */
+     if (pt->flush_queue_nonempty) {
+         bool local_prot = local_heap_protected(dcontext);
+diff --git a/core/monitor.c b/core/monitor.c
+index b8a82a5..863e8c2 100644
+--- a/core/monitor.c
++++ b/core/monitor.c
+@@ -1119,7 +1119,7 @@ static inline uint
+ trace_flags_from_trace_head_flags(uint head_flags)
+ {
+     uint trace_flags = 0;
+-    if (!INTERNAL_OPTION(unsafe_ignore_eflags_prefix)) {
++    if (!DYNAMO_OPTION(unsafe_ignore_eflags_prefix)) {
+         trace_flags |= (head_flags & FRAG_WRITES_EFLAGS_6);
+         trace_flags |= (head_flags & FRAG_WRITES_EFLAGS_OF);
+     }
+diff --git a/core/options.c b/core/options.c
+index 6bf67bb..a888bf0 100644
+--- a/core/options.c
++++ b/core/options.c
+@@ -1451,8 +1451,8 @@ check_option_compatibility_helper(int recurse_count)
+         changed_options = true;
+     }
+ #        endif
+-    if (INTERNAL_OPTION(unsafe_ignore_eflags_ibl) &&
+-        !INTERNAL_OPTION(unsafe_ignore_eflags_prefix)) {
++    if (DYNAMO_OPTION(unsafe_ignore_eflags_ibl) &&
++        !DYNAMO_OPTION(unsafe_ignore_eflags_prefix)) {
+         USAGE_ERROR("-unsafe_ignore_eflags_ibl requires -unsafe_ignore_eflags_prefix, "
+                     "enabling");
+         dynamo_options.unsafe_ignore_eflags_prefix = true;
+@@ -1462,10 +1462,10 @@ check_option_compatibility_helper(int recurse_count)
+     /* saving in the trace and restoring in ibl means that
+      * -unsafe_ignore_eflags_{trace,ibl} must be equivalent
+      */
+-    if ((INTERNAL_OPTION(unsafe_ignore_eflags_ibl) &&
+-         !INTERNAL_OPTION(unsafe_ignore_eflags_trace)) ||
+-        (!INTERNAL_OPTION(unsafe_ignore_eflags_ibl) &&
+-         INTERNAL_OPTION(unsafe_ignore_eflags_trace))) {
++    if ((DYNAMO_OPTION(unsafe_ignore_eflags_ibl) &&
++         !DYNAMO_OPTION(unsafe_ignore_eflags_trace)) ||
++        (!DYNAMO_OPTION(unsafe_ignore_eflags_ibl) &&
++         DYNAMO_OPTION(unsafe_ignore_eflags_trace))) {
+         USAGE_ERROR("-unsafe_ignore_eflags_ibl must match -unsafe_ignore_eflags_trace "
+                     "for x64: enabling both");
+         dynamo_options.unsafe_ignore_eflags_trace = true;
+diff --git a/core/optionsx.h b/core/optionsx.h
+index e95d757..251ac3c 100644
+--- a/core/optionsx.h
++++ b/core/optionsx.h
+@@ -889,6 +889,21 @@ OPTION_COMMAND_INTERNAL(
+  * turn them on.
+  * We mark as pcache-affecting though we have other explicit checks
+  */
++/* a2a: experimental shadow return stack so that app returns are executed by a
++ * real ret and predicted by the hardware return stack buffer.  Requires bbs only
++ * and no resets (cached return pcs must stay valid until a flush is acknowledged).
++ */
++OPTION_COMMAND(
++    bool, rsb_returns, false, "rsb_returns",
++    {
++        if (options->rsb_returns) {
++            DISABLE_TRACES(options);
++            DISABLE_RESET(options);
++        }
++    },
++    "use a shadow stack + hardware ret for app returns (x86-64, experimental)", STATIC,
++    OP_PCACHE_GLOBAL)
++
+ /* FIXME i#1551, i#1569: enable traces on ARM/AArch64 once we have them working */
+ OPTION_COMMAND(
+     bool, disable_traces, IF_X86_ELSE(false, true), "disable_traces",
+@@ -3213,7 +3228,7 @@ OPTION_INTERNAL(bool, unsafe_hang_process, "unsafe: hang the process")
+ /* unsafe experimental options */
+ OPTION_DEFAULT_INTERNAL(bool, unsafe_ignore_overflow, false,
+                         "do not preserve OF flag, unsafe")
+-OPTION_COMMAND_INTERNAL(
++OPTION_COMMAND(
+     bool, unsafe_ignore_eflags, false, "unsafe_ignore_eflags",
+     {
+         if (options->unsafe_ignore_eflags) { /* else leave alone */
+@@ -3225,11 +3240,11 @@ OPTION_COMMAND_INTERNAL(
+     "do not preserve EFLAGS on any part of ind br handling, unsafe", STATIC,
+     OP_PCACHE_NOP)
+ 
+-OPTION_DEFAULT_INTERNAL(bool, unsafe_ignore_eflags_trace, false,
++OPTION_DEFAULT(bool, unsafe_ignore_eflags_trace, false,
+                         "do not preserve EFLAGS on in-trace cmp, unsafe")
+-OPTION_DEFAULT_INTERNAL(bool, unsafe_ignore_eflags_prefix, false,
++OPTION_DEFAULT(bool, unsafe_ignore_eflags_prefix, false,
+                         "do not preserve EFLAGS on prefixes, unsafe")
+-OPTION_DEFAULT_INTERNAL(bool, unsafe_ignore_eflags_ibl, false,
++OPTION_DEFAULT(bool, unsafe_ignore_eflags_ibl, false,
+                         "do not preserve EFLAGS in ibl proper, unsafe")
+ 
+ OPTION_DEFAULT(liststring_t, ignore_assert_list, EMPTY_STRING,
+diff --git a/core/translate.c b/core/translate.c
+index 67af93b..384f7a4 100644
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -936,6 +936,138 @@ recreate_app_state_from_info(dcontext_t *tdcontext, const translation_info_t *in
+  * The caller must ensure tdcontext remains valid.
+  */
+ /* Use THREAD_GET instead of THREAD so log messages go to calling thread */
++
++#if defined(X86) && defined(X64)
++/* a2a: -rsb_returns sequences are non-linear and switch the meaning of xsp/xcx/
++ * xdx/xax in ways the generic walk cannot follow, so translate them here using
++ * the role notes set by mangle.c.
++ */
++static reg_t
++rsb_tls_read(dcontext_t *tdcontext, ushort offs)
++{
++    return *(reg_t *)((byte *)tdcontext->local_state + offs);
++}
++
++bool
++rsb_recreate_state(dcontext_t *tdcontext, instrlist_t *ilist, byte *start_cache,
++                   priv_mcontext_t *mc, bool just_pc)
++{
++    cache_pc target = mc->pc;
++    byte *cpc = start_cache;
++    instr_t *inst, *prev = NULL;
++    int role = 0;
++    bool after_last = false;
++    app_pc xl8 = NULL, answer;
++    priv_mcontext_t m;
++    reg_t tmp, tmp2, xcx_slot;
++    if (!DYNAMO_OPTION(rsb_returns) || tdcontext == NULL ||
++        tdcontext == GLOBAL_DCONTEXT || tdcontext->local_state == NULL)
++        return false;
++    for (inst = instrlist_first(ilist); inst != NULL; inst = instr_get_next(inst)) {
++        int len = instr_length(tdcontext, inst);
++        if (len == 0)
++            continue;
++        if (cpc == target) {
++            ptr_uint_t note = (ptr_uint_t)instr_get_note(inst);
++            if ((note & 0xffff0000) == RSB_NOTE_MAGIC) {
++                role = (int)(note & 0xffff);
++                xl8 = instr_get_translation(inst);
++            } else if (prev != NULL) {
++                ptr_uint_t pn = (ptr_uint_t)instr_get_note(prev);
++                if ((pn & 0xffff0000) == RSB_NOTE_MAGIC &&
++                    ((pn & 0xffff) == RSB_C_LAST || (pn & 0xffff) == RSB_C_LAST_IND ||
++                     (pn & 0xffff) == RSB_R_LAST)) {
++                    role = (int)(pn & 0xffff);
++                    after_last = true;
++                    xl8 = instr_get_translation(prev);
++                }
++            }
++            break;
++        }
++        if (cpc > target)
++            return false;
++        prev = inst;
++        cpc += len;
++    }
++    if (role == 0 || xl8 == NULL || inst == NULL)
++        return false;
++    tmp = rsb_tls_read(tdcontext, TLS_RSB_TMP_SLOT);
++    tmp2 = rsb_tls_read(tdcontext, TLS_RSB_TMP2_SLOT);
++    xcx_slot = rsb_tls_read(tdcontext, MANGLE_XCX_SPILL_SLOT);
++    answer = xl8;
++    m = *mc;
++    if (after_last) {
++        switch (role) {
++        case RSB_C_LAST_IND:
++            m.xcx = xcx_slot;
++            m.xsp += 8; /* undo the app retaddr push */
++            break;
++        case RSB_C_LAST: m.xsp += 8; break;
++        case RSB_R_LAST: /* slow exit: pre-ret */
++            m.xsp -= 8;
++            m.xcx = xcx_slot;
++            break;
++        default: return false;
++        }
++    } else {
++        switch (role) {
++        case RSB_C_CALL: break;
++        case RSB_C_RETPT: answer = opnd_get_pc(instr_get_target(inst)); break;
++        case RSB_C_SP8: m.xsp += 8; break;
++        case RSB_C_SP8_DX:
++            m.xsp += 8;
++            m.xdx = tmp;
++            break;
++        case RSB_C_SP0_DX_AX:
++            m.xdx = tmp;
++            m.xax = tmp2;
++            break;
++        case RSB_C_SP8_DX_AX:
++            m.xsp += 8;
++            m.xdx = tmp;
++            m.xax = tmp2;
++            break;
++        case RSB_C_LAST:
++        case RSB_C_LAST_IND: /* xax already restored */
++            m.xsp += 8;
++            m.xdx = tmp;
++            break;
++        case RSB_R_PRE:
++            m.xsp -= 8;
++            m.xcx = xcx_slot;
++            break;
++        case RSB_R_PRE_DX:
++            m.xsp -= 8;
++            m.xcx = xcx_slot;
++            m.xdx = tmp;
++            break;
++        case RSB_R_POST_SP0:
++        case RSB_R_POST_SP8:
++            answer = (app_pc)mc->xdx; /* the matched target */
++            if (role == RSB_R_POST_SP8)
++                m.xsp += 8;
++            m.xcx = xcx_slot;
++            m.xdx = tmp;
++            break;
++        case RSB_R_LAST: {
++            reg_t idx = (mc->xsp + 8) & 0xffff;
++            answer = (app_pc) *
++                (reg_t *)((byte *)tdcontext->local_state + RSB_TABLE_OFFS + idx * 2);
++            m.xsp += 8;
++            break;
++        }
++        default: return false;
++        }
++    }
++    LOG(THREAD_GET, LOG_INTERP, 2, "recreate_app -- rsb role %d%s: pc " PFX "\n", role,
++        after_last ? " (after)" : "", answer);
++    if (!just_pc)
++        *mc = m;
++    mc->pc = answer;
++    return true;
++}
++#endif
++
+ static recreate_success_t
+ recreate_app_state_from_ilist(dcontext_t *tdcontext, instrlist_t *ilist, byte *start_app,
+                               byte *start_cache, byte *end_cache, priv_mcontext_t *mc,
+@@ -968,6 +1100,10 @@ recreate_app_state_from_ilist(dcontext_t *tdcontext, instrlist_t *ilist, byte *s
+     prev_bytes = NULL;
+ 
+     translate_walk_init(&walk, start_cache, end_cache, mc);
++#if defined(X86) && defined(X64)
++    if (rsb_recreate_state(tdcontext, ilist, start_cache, mc, just_pc))
++        return res;
++#endif
+ 
+     for (inst = instrlist_first(ilist); inst; inst = instr_get_next(inst)) {
+         int len = instr_length(tdcontext, inst);
+diff --git a/core/unix/module.c b/core/unix/module.c
+index c21c694..f14ee43 100644
+--- a/core/unix/module.c
++++ b/core/unix/module.c
+@@ -85,7 +85,13 @@ os_module_area_init(module_area_t *ma, app_pc base, size_t view_size, bool at_ma
+                                     !at_map, /* i#1589: ld.so relocates .dynamic */
+                                     &mod_base, NULL, &mod_end, &soname, &ma->os_data);
+     }
+-    if (ma->os_data.contiguous) {
++    if (ma->os_data.num_segments == 0 || ma->os_data.segments == NULL) {
++        /* avx2_to_avx1 patch: the program headers could not be read from the
++         * first mapping (e.g. moved to the end of the file by patchelf, as in
++         * some game binaries).  Record the first view instead of crashing. */
++        module_list_add_mapping(ma, base, base + view_size);
++        ma->end = base + view_size;
++    } else if (ma->os_data.contiguous) {
+         app_pc map_end = ma->os_data.segments[ma->os_data.num_segments - 1].end;
+         module_list_add_mapping(ma, base, map_end);
+         /* update, since may just be 1st segment size */
+diff --git a/core/unix/os.c b/core/unix/os.c
+index 9d9becd..999d341 100644
+--- a/core/unix/os.c
++++ b/core/unix/os.c
+@@ -1991,6 +1991,32 @@ os_get_priv_tls_base(dcontext_t *dcontext, reg_id_t reg)
+     return NULL;
+ }
+ 
++#if defined(X86) && defined(X64)
++ushort
++os_rsb_tmp_offs(void)
++{
++    return (ushort)(offsetof(os_local_state_t, rsb_tmp) -
++                    offsetof(os_local_state_t, state));
++}
++
++ushort
++os_rsb_tmp2_offs(void)
++{
++    return (ushort)(offsetof(os_local_state_t, rsb_tmp2) -
++                    offsetof(os_local_state_t, state));
++}
++
++reg_t *
++os_rsb_dirty_flag(dcontext_t *dcontext)
++{
++    return (reg_t *)((byte *)dcontext->local_state + offsetof(os_local_state_t, rsb_dirty) -
++                     offsetof(os_local_state_t, state));
++}
++#endif
++#ifndef TLS_SEGMENT_SIZE
++#    define TLS_SEGMENT_SIZE() PAGE_SIZE
++#endif
++
+ os_local_state_t *
+ get_os_tls(void)
+ {
+@@ -2323,7 +2349,7 @@ os_tls_init(void)
+      */
+     byte *segment = tls_get_dr_addr();
+ #    else
+-    byte *segment = heap_mmap(PAGE_SIZE, MEMPROT_READ | MEMPROT_WRITE,
++    byte *segment = heap_mmap(TLS_SEGMENT_SIZE(), MEMPROT_READ | MEMPROT_WRITE,
+                               VMM_SPECIAL_MMAP | VMM_PER_THREAD);
+ #    endif
+     os_local_state_t *os_tls = (os_local_state_t *)segment;
+@@ -2463,7 +2489,7 @@ os_tls_exit(local_state_t *local_state, bool other_thread)
+     /* ASSUMPTION: local_state_t is laid out at same start as local_state_extended_t */
+     os_local_state_t *os_tls =
+         (os_local_state_t *)(((byte *)local_state) - offsetof(os_local_state_t, state));
+-    heap_munmap(os_tls->self, PAGE_SIZE, VMM_SPECIAL_MMAP | VMM_PER_THREAD);
++    heap_munmap(os_tls->self, TLS_SEGMENT_SIZE(), VMM_SPECIAL_MMAP | VMM_PER_THREAD);
+ #    endif
+ #else
+     global_heap_free(tls_table, MAX_THREADS * sizeof(tls_slot_t) HEAPACCT(ACCT_OTHER));
+@@ -8233,6 +8259,19 @@ pre_system_call(dcontext_t *dcontext)
+         /* we handle arch_prctl in post_syscall */
+         dcontext->sys_param0 = sys_param(dcontext, 0);
+         dcontext->sys_param1 = sys_param(dcontext, 1);
++        /* avx2_to_avx1 patch: DR keeps its own TLS in GS.  Letting the kernel
++         * change the GS base (Wine sets it to the TEB) leaves DR's syscall exit
++         * path running on the application's GS and the thread is lost.  The
++         * application's GS base is virtual anyway (app segment refs are
++         * mangled), so emulate SET_GS/GET_GS without the syscall. */
++        if (INTERNAL_OPTION(mangle_app_seg) &&
++            (dcontext->sys_param0 == ARCH_SET_GS ||
++             dcontext->sys_param0 == ARCH_GET_GS)) {
++            tls_handle_post_arch_prctl(dcontext, dcontext->sys_param0,
++                                       dcontext->sys_param1);
++            execute_syscall = false;
++            set_success_return_val(dcontext, 0);
++        }
+         break;
+     }
+ #    endif
+@@ -9284,7 +9323,8 @@ post_system_call(dcontext_t *dcontext)
+ #endif
+ #if defined(LINUX) && defined(X86) && defined(X64)
+     case SYS_arch_prctl: {
+-        if (success && INTERNAL_OPTION(mangle_app_seg)) {
++        if (success && INTERNAL_OPTION(mangle_app_seg) &&
++            dcontext->sys_param0 != ARCH_SET_GS && dcontext->sys_param0 != ARCH_GET_GS) {
+             tls_handle_post_arch_prctl(dcontext, dcontext->sys_param0,
+                                        dcontext->sys_param1);
+         }
+diff --git a/core/unix/signal.c b/core/unix/signal.c
+index 55f3eaf..c04a511 100644
+--- a/core/unix/signal.c
++++ b/core/unix/signal.c
+@@ -4428,6 +4428,50 @@ abort_on_DR_fault(dcontext_t *dcontext, app_pc pc, byte *target, int sig,
+     ASSERT_NOT_REACHED();
+ }
+ 
++#if defined(X86) && defined(X64)
++/* a2a: -rsb_returns.  The ret fast path leaves the fragment through a real ret
++ * instead of an exit cti, so unlinking alone would not bound signal delivery.
++ * Disable it in the interrupted fragment by zeroing the rel8 of its
++ * "xchg %rdx,%rcx; jrcxz match; mov %rdx,%rcx" (a jrcxz to the next instr is
++ * the mismatch path).  Single-byte writes are atomic.
++ */
++static bool
++rsb_disable_fast_ret(dcontext_t *dcontext, fragment_t *f)
++{
++    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
++    byte *pc, *end;
++    if (!DYNAMO_OPTION(rsb_returns) || info == NULL || info->rsb_patch_pc != NULL ||
++        TEST(FRAG_COARSE_GRAIN, f->flags))
++        return false;
++    pc = f->start_pc;
++    /* f may be a fake (pclookup) fragment_t without stub info: scan it whole. */
++    end = f->start_pc + f->size;
++    for (; pc + 8 <= end; pc++) {
++        if (pc[0] == 0x48 && pc[1] == 0x87 && pc[2] == 0xca && pc[3] == 0xe3 &&
++            pc[4] != 0 && pc[5] == 0x48 && pc[6] == 0x8b && pc[7] == 0xca) {
++            info->rsb_patch_val = pc[4];
++            info->rsb_patch_pc = pc + 4;
++            *(volatile byte *)(pc + 4) = 0;
++            return true;
++        }
++    }
++    return false;
++}
++
++static void
++rsb_restore_fast_ret(dcontext_t *dcontext, thread_sig_info_t *info)
++{
++    byte *pc = info->rsb_patch_pc;
++    if (pc != NULL) {
++        /* Only if the code is still ours (the fragment may have been flushed). */
++        if (pc[-4] == 0x48 && pc[-3] == 0x87 && pc[-2] == 0xca && pc[-1] == 0xe3 &&
++            pc[0] == 0 && pc[1] == 0x48 && pc[2] == 0x8b && pc[3] == 0xca)
++            *(volatile byte *)pc = info->rsb_patch_val;
++        info->rsb_patch_pc = NULL;
++    }
++}
++#endif
++
+ /* Returns whether unlinked or mangled syscall.
+  * Restored in receive_pending_signal.
+  */
+@@ -4480,6 +4524,10 @@ unlink_fragment_for_signal(dcontext_t *dcontext, fragment_t *f,
+         LOG(THREAD, LOG_ASYNCH, 3, "\toutgoing already unlinked for interrupted F%d\n",
+             f->id);
+     }
++#if defined(X86) && defined(X64)
++    if (rsb_disable_fast_ret(dcontext, f))
++        changed = true;
++#endif
+     if (TEST(FRAG_HAS_SYSCALL, f->flags)) {
+         /* Syscalls are signal barriers!
+          * Make sure the next syscall (if any) in f is not executed!
+@@ -4526,6 +4574,9 @@ relink_interrupted_fragment(dcontext_t *dcontext, thread_sig_info_t *info)
+                                 true /*skip exit cti*/);
+         }
+     }
++#if defined(X86) && defined(X64)
++    rsb_restore_fast_ret(dcontext, info);
++#endif
+     info->interrupted = NULL;
+     info->interrupted_pc = NULL;
+ }
+@@ -7739,6 +7790,21 @@ os_forge_exception(app_pc target_pc, dr_exception_type_t type)
+      * If this gets problematic we could switch to approach #2.
+      */
+     thread_set_segment_registers(sc);
++#if defined(X86) && defined(LINUX)
++    /* a2a: fill in what the kernel would, so that handlers that look at the trap
++     * (Wine's segv_handler: "Got unexpected trap 0" -> illegal instruction instead
++     * of an access violation) see a native-looking frame.
++     */
++    if (sig == SIGSEGV) {
++        sc->trapno = 14;   /* #PF */
++        sc->err = 0x14;    /* user-mode instruction fetch, page not present */
++        sc->cr2 = (unsigned long)target_pc;
++        frame->info.si_code = SEGV_MAPERR;
++    } else if (sig == SIGILL) {
++        sc->trapno = 6; /* #UD */
++        frame->info.si_code = ILL_ILLOPN;
++    }
++#endif
+ #if defined(X86) && defined(LINUX)
+     if (sig_has_restorer(info, sig))
+         frame->pretcode = (char *)info->sighand->action[sig]->restorer;
+diff --git a/core/unix/signal_private.h b/core/unix/signal_private.h
+index 84f2050..5f6adce 100644
+--- a/core/unix/signal_private.h
++++ b/core/unix/signal_private.h
+@@ -520,6 +520,11 @@ typedef struct _thread_sig_info_t {
+     void *sigheap;           /* special heap */
+     fragment_t *interrupted; /* frag we unlinked for delaying signal */
+     cache_pc interrupted_pc; /* pc within frag we unlinked for delaying signal */
++#if defined(X86) && defined(X64)
++    /* a2a: -rsb_returns fast-path branch disabled while a signal is pending. */
++    byte *rsb_patch_pc;
++    byte rsb_patch_val;
++#endif
+ 
+ #if defined(X86) && defined(LINUX)
+     /* As the xstate buffer varies dynamically and gets large (with avx512
+diff --git a/core/unix/tls.h b/core/unix/tls.h
+index 201e2fc..27fc4a6 100644
+--- a/core/unix/tls.h
++++ b/core/unix/tls.h
+@@ -302,6 +302,12 @@ typedef struct _os_local_state_t {
+         void *client_tls[MAX_NUM_CLIENT_TLS];
+     };
+ #endif
++#if defined(X86) && defined(X64)
++    /* a2a: -rsb_returns scratch slot and "table must be cleared" flag. */
++    reg_t rsb_tmp;
++    reg_t rsb_tmp2;
++    reg_t rsb_dirty;
++#endif
+ } os_local_state_t;
+ 
+ os_local_state_t *

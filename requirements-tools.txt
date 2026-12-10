@@ -1,0 +1,2 @@
+# Optional: tools/avx2scan.py. Install in a virtual environment.
+capstone==5.0.6

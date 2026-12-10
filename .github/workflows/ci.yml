@@ -1,0 +1,43 @@
+name: Build and compare
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86-64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git curl python3 \
+            zlib1g-dev libunwind-dev libsnappy-dev liblz4-dev
+      - name: Check reference CPU features
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          flags = next(line.split(':', 1)[1].split()
+                       for line in Path('/proc/cpuinfo').read_text().splitlines()
+                       if line.startswith('flags'))
+          missing = {'avx2', 'fma', 'bmi1', 'bmi2', 'adx'} - set(flags)
+          if missing:
+              raise SystemExit('Native reference needs: ' + ', '.join(sorted(missing)))
+          PY
+      - name: Build against DynamoRIO 11.3.0
+        run: ./build.sh --dr-prebuilt
+      - name: Run differential tests
+        run: ctest --test-dir build --output-on-failure --parallel 2
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-logs
+          path: build/Testing/Temporary/
+          if-no-files-found: ignore

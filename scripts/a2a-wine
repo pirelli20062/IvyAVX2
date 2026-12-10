@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 pirelli20062
+# Runs Wine under DynamoRIO with the avx2_to_avx1 client.  Meant to replace
+# Wine's launcher in front-ends that call "$WINELOADER ..." (PortProton):
+#
+#   export A2A_REAL_WINE="$WINELOADER"
+#   export WINELOADER=/path/to/avx2_to_avx1/scripts/a2a-wine
+#
+# Environment:
+#   A2A_REAL_WINE   the real wine launcher (required)
+#   A2A_DRRUN       drrun   (default: ../third_party/DynamoRIO-*/bin64/drrun next to this script)
+#   A2A_CLIENT      client  (default: ../build/libavx2_to_avx1.so, else ../prebuilt/...)
+#   A2A_DR_OPTS     DynamoRIO options (default: -no_enable_reset; see below)
+#   A2A_OPTS        client options    (default: -cpuid_mode spoof)
+#   A2A_LOG         if set, a file that receives one line per launch
+#   A2A_RSB=1       experimental: add -rsb_returns (see README)
+#   A2A_NOTRACES=1  add -disable_traces
+#   A2A_DISABLE=1   run the real wine directly (quick A/B check)
+#   A2A_DIAG=1      crash diagnostics: full log (DynamoRIO, client, Wine +seh/+loaddll)
+#                   in ~/a2a-logs/<game>.exe-<date>.log; A2A_WINEDEBUG overrides channels
+set -u
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+root=$(dirname "$here")
+
+real=${A2A_REAL_WINE:-}
+if [[ -z "$real" || ! -x "$real" ]]; then
+    echo "a2a-wine: set A2A_REAL_WINE to the real wine launcher" >&2
+    exit 127
+fi
+# The client is 64-bit only.  Proton/Wine builds ship "wine" as the 32-bit
+# loader (it re-executes wine64 for 64-bit programs); go to wine64 directly.
+elf_class() { od -An -t u1 -j 4 -N 1 "$1" 2>/dev/null | tr -d ' '; }
+if [[ "$(head -c 4 "$real" | od -An -c | tr -d ' ')" == "177ELF" && "$(elf_class "$real")" == 1 ]]; then
+    if [[ -x "$(dirname "$real")/wine64" ]]; then
+        real="$(dirname "$real")/wine64"
+    else
+        echo "a2a-wine: $real is 32-bit and there is no wine64 next to it" >&2
+        exit 126
+    fi
+fi
+
+if [[ "${A2A_DISABLE:-0}" == 1 ]]; then
+    exec "$real" "$@"
+fi
+
+drrun=${A2A_DRRUN:-}
+if [[ -z "$drrun" ]]; then
+    for d in "$root"/third_party/DynamoRIO-*/bin64/drrun; do
+        [[ -x "$d" ]] && drrun=$d && break
+    done
+fi
+client=${A2A_CLIENT:-}
+if [[ -z "$client" ]]; then
+    for c in "$root/build/libavx2_to_avx1.so" "$root/prebuilt/libavx2_to_avx1.so"; do
+        [[ -f "$c" ]] && client=$c && break
+    done
+fi
+if [[ -z "$drrun" || -z "$client" ]]; then
+    echo "a2a-wine: drrun or client not found (set A2A_DRRUN / A2A_CLIENT)" >&2
+    exit 127
+fi
+
+# shellcheck disable=SC2206
+# Defaults are the configuration that runs games (Alan Wake 2).  Optional, via
+# A2A_DR_OPTS: -vm_base 0x400000000 -no_vm_base_near_app (silences the
+# preloader "failed to reserve range" warnings), -trace_threshold 20 (speed).
+# Both made Alan Wake 2 hang on start, so they are off.  -unsafe_ignore_eflags
+# must not be used with Wine: it restores a full thread context (flags
+# included) and then jumps through a register.
+dr_opts=(${A2A_DR_OPTS:--no_enable_reset})
+[[ "${A2A_RSB:-0}" == 1 ]] && dr_opts+=(-rsb_returns)
+[[ "${A2A_NOTRACES:-0}" == 1 ]] && dr_opts+=(-disable_traces)
+# shellcheck disable=SC2206
+cl_opts=(${A2A_OPTS:--cpuid_mode spoof})
+# Wine needs DynamoRIO with patches/dynamorio-11.3-avx2_to_avx1.patch
+# (installed by scripts/install_patched_dynamorio.sh, which leaves a .orig)
+drlib="$(dirname "$(dirname "$drrun")")/lib64/release/libdynamorio.so"
+patched=no
+[[ -f "$drlib.orig" ]] && ! cmp -s "$drlib" "$drlib.orig" && patched=yes
+if [[ $patched == no ]]; then
+    echo "a2a-wine: WARNING: $drlib is not the patched build; Wine will crash." \
+         "Run scripts/install_patched_dynamorio.sh" >&2
+fi
+# shellcheck source=a2a-diag.inc
+. "$here/a2a-diag.inc"
+if ! a2a_diag_on && [[ -n "${A2A_LOG:-}" ]]; then
+    printf '%s a2a-wine: patched DR: %s; %s %s -c %s %s -- %s %s\n' "$(date '+%F %T')" \
+        "$patched" "$drrun" "${dr_opts[*]}" "$client" "${cl_opts[*]}" "$real" "$*" >> "$A2A_LOG"
+    # DynamoRIO and client messages go to stderr: keep a copy
+    exec 2> >(tee -a "$A2A_LOG" >&2)
+fi
+# DynamoRIO needs an ELF executable: a launcher script runs under its interpreter
+# (DynamoRIO then follows it into the exec'd wine binary)
+interp=()
+if [[ "$(head -c 2 "$real")" == "#!" ]]; then
+    read -r -a interp < <(head -n 1 "$real" | cut -c3-)
+fi
+if a2a_diag_on; then
+    A2A_DIAG_WINE=1 a2a_diag_setup "$real" "$@"
+    a2a_diag_run "$drrun" "${dr_opts[@]}" -c "$client" "${cl_opts[@]}" -- "${interp[@]}" "$real" "$@"
+    exit $?
+fi
+exec "$drrun" "${dr_opts[@]}" -c "$client" "${cl_opts[@]}" -- "${interp[@]}" "$real" "$@"

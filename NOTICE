@@ -1,0 +1,14 @@
+IvyAVX2 (avx2_to_avx1)
+Copyright (C) 2026 pirelli20062
+
+The original project code is licensed under the GNU General Public License,
+version 3 only (SPDX-License-Identifier: GPL-3.0-only). See LICENSE.
+
+The license grants permissions to use, modify and distribute the software;
+it does not transfer ownership of the original author's copyright.
+Copyright and license notices must be preserved when distributing copies.
+Distributed modifications must be identified as changes under the GPL.
+Contributors retain copyright in their own contributions.
+
+Third-party code and notices retain their respective copyrights and licenses.
+See docs/THIRD_PARTY.md and docs/licenses/DynamoRIO-License.txt.

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 pirelli20062
+# Runs a Linux program under DynamoRIO with the avx2_to_avx1 client and the
+# fastest DynamoRIO settings found for this project (see README, "Скорость
+# DynamoRIO").  Usage:
+#
+#   scripts/a2a-run [client options --] program [args...]
+#   scripts/a2a-run -cpuid_mode spoof -- ./geekbench_avx2
+#
+# Environment:
+#   A2A_DRRUN     drrun   (default: ../third_party/DynamoRIO-*/bin64/drrun)
+#   A2A_CLIENT    client  (default: ../build/libavx2_to_avx1.so, else ../prebuilt/...)
+#   A2A_DR_OPTS   DynamoRIO options (default: see A2A_FAST below)
+#   A2A_SAFE=1    drop -unsafe_ignore_eflags (flags are then preserved across
+#                 indirect branches, as with stock DynamoRIO)
+#   A2A_RSB=1     experimental: -rsb_returns (returns predicted by the CPU's
+#                 return stack buffer; implies -disable_traces; patched DR only)
+#   A2A_NOTRACES=1  add -disable_traces (to compare against A2A_RSB=1)
+#   A2A_DIAG=1    crash diagnostics: full log in ~/a2a-logs (see a2a-diag.inc)
+set -u
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+root=$(dirname "$here")
+
+drrun=${A2A_DRRUN:-}
+if [[ -z "$drrun" ]]; then
+    for d in "$root"/third_party/DynamoRIO-*/bin64/drrun; do
+        [[ -x "$d" ]] && drrun=$d && break
+    done
+fi
+client=${A2A_CLIENT:-}
+if [[ -z "$client" ]]; then
+    for c in "$root/build/libavx2_to_avx1.so" "$root/prebuilt/libavx2_to_avx1.so"; do
+        [[ -f "$c" ]] && client=$c && break
+    done
+fi
+[[ -n "$drrun" && -n "$client" ]] || { echo "a2a-run: drrun or client not found" >&2; exit 127; }
+
+# -unsafe_ignore_eflags needs the patched libdynamorio.so
+drlib="$(dirname "$(dirname "$drrun")")/lib64/release/libdynamorio.so"
+patched=no
+[[ -f "$drlib.orig" ]] && ! cmp -s "$drlib" "$drlib.orig" && patched=yes
+
+A2A_FAST="-no_enable_reset"
+if [[ $patched == yes && "${A2A_SAFE:-0}" != 1 ]]; then
+    A2A_FAST="$A2A_FAST -unsafe_ignore_eflags"
+fi
+if [[ "${A2A_RSB:-0}" == 1 ]]; then
+    if [[ $patched == yes ]]; then
+        A2A_FAST="$A2A_FAST -rsb_returns"
+    else
+        echo "a2a-run: A2A_RSB=1 needs the patched libdynamorio.so; ignored" >&2
+    fi
+fi
+[[ "${A2A_NOTRACES:-0}" == 1 ]] && A2A_FAST="$A2A_FAST -disable_traces"
+# shellcheck disable=SC2206
+dr_opts=(${A2A_DR_OPTS:-$A2A_FAST})
+
+cl_opts=()
+if [[ " $* " == *" -- "* ]]; then
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        cl_opts+=("$1")
+        shift
+    done
+    shift
+fi
+[[ $# -gt 0 ]] || { echo "usage: a2a-run [client options --] program [args]" >&2; exit 2; }
+# shellcheck source=a2a-diag.inc
+. "$here/a2a-diag.inc"
+if a2a_diag_on; then
+    a2a_diag_setup "$@"
+    a2a_diag_run "$drrun" "${dr_opts[@]}" -c "$client" "${cl_opts[@]}" -- "$@"
+    exit $?
+fi
+exec "$drrun" "${dr_opts[@]}" -c "$client" "${cl_opts[@]}" -- "$@"

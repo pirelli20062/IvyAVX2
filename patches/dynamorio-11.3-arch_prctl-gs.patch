@@ -1,0 +1,34 @@
+diff --git a/core/unix/os.c b/core/unix/os.c
+index 9d9becd..aaf2a06 100644
+--- a/core/unix/os.c
++++ b/core/unix/os.c
+@@ -8233,6 +8233,19 @@ pre_system_call(dcontext_t *dcontext)
+         /* we handle arch_prctl in post_syscall */
+         dcontext->sys_param0 = sys_param(dcontext, 0);
+         dcontext->sys_param1 = sys_param(dcontext, 1);
++        /* avx2_to_avx1 patch: DR keeps its own TLS in GS.  Letting the kernel
++         * change the GS base (Wine sets it to the TEB) leaves DR's syscall exit
++         * path running on the application's GS and the thread is lost.  The
++         * application's GS base is virtual anyway (app segment refs are
++         * mangled), so emulate SET_GS/GET_GS without the syscall. */
++        if (INTERNAL_OPTION(mangle_app_seg) &&
++            (dcontext->sys_param0 == ARCH_SET_GS ||
++             dcontext->sys_param0 == ARCH_GET_GS)) {
++            tls_handle_post_arch_prctl(dcontext, dcontext->sys_param0,
++                                       dcontext->sys_param1);
++            execute_syscall = false;
++            set_success_return_val(dcontext, 0);
++        }
+         break;
+     }
+ #    endif
+@@ -9284,7 +9297,8 @@ post_system_call(dcontext_t *dcontext)
+ #endif
+ #if defined(LINUX) && defined(X86) && defined(X64)
+     case SYS_arch_prctl: {
+-        if (success && INTERNAL_OPTION(mangle_app_seg)) {
++        if (success && INTERNAL_OPTION(mangle_app_seg) &&
++            dcontext->sys_param0 != ARCH_SET_GS && dcontext->sys_param0 != ARCH_GET_GS) {
+             tls_handle_post_arch_prctl(dcontext, dcontext->sys_param0,
+                                        dcontext->sys_param1);
+         }

@@ -1,0 +1,166 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 pirelli20062
+ */
+/* Instruction table for avx2_to_avx1 (X-macro).
+ *
+ *   X(dr_opcode_suffix, kind, condition, p1, p2)
+ *
+ * kind/condition/p1/p2 are documented in common.h (kind_t, cond_t).
+ * This file is the single source of truth: the dispatcher, the verifier, the
+ * statistics printer and docs/INSTRUCTIONS.md are all derived from it.
+ */
+
+/* ---- 1:1 opcode renames (Intel SDM vol.2: identical operand encoding) ---- */
+X(vpand, K_RENAME, C_YMM, OP_vandps, 0)
+X(vpandn, K_RENAME, C_YMM, OP_vandnps, 0)
+X(vpor, K_RENAME, C_YMM, OP_vorps, 0)
+X(vpxor, K_RENAME, C_YMM, OP_vxorps, 0)
+X(vinserti128, K_RENAME, C_ALWAYS, OP_vinsertf128, 0)
+X(vextracti128, K_RENAME, C_ALWAYS, OP_vextractf128, 0)
+X(vperm2i128, K_RENAME, C_ALWAYS, OP_vperm2f128, 0)
+X(vbroadcasti128, K_RENAME, C_ALWAYS, OP_vbroadcastf128, 0)
+X(vpblendd, K_RENAME, C_ALWAYS, OP_vblendps, 0)
+X(vpmaskmovd, K_RENAME, C_ALWAYS, OP_vmaskmovps, 0)
+X(vpmaskmovq, K_RENAME, C_ALWAYS, OP_vmaskmovpd, 0)
+
+/* ---- 256 -> 2 x 128 split, every ymm operand halved ---- */
+#define SPLIT(op) X(op, K_SPLIT, C_YMM, 0, 0)
+SPLIT(vpabsb) SPLIT(vpabsw) SPLIT(vpabsd)
+SPLIT(vpacksswb) SPLIT(vpackssdw) SPLIT(vpackusdw) SPLIT(vpackuswb)
+SPLIT(vpaddb) SPLIT(vpaddw) SPLIT(vpaddd) SPLIT(vpaddq)
+SPLIT(vpaddsb) SPLIT(vpaddsw) SPLIT(vpaddusb) SPLIT(vpaddusw)
+SPLIT(vpsubb) SPLIT(vpsubw) SPLIT(vpsubd) SPLIT(vpsubq)
+SPLIT(vpsubsb) SPLIT(vpsubsw) SPLIT(vpsubusb) SPLIT(vpsubusw)
+SPLIT(vpalignr) SPLIT(vpavgb) SPLIT(vpavgw)
+SPLIT(vpblendvb) SPLIT(vpblendw)
+SPLIT(vpcmpeqb) SPLIT(vpcmpeqw) SPLIT(vpcmpeqd) SPLIT(vpcmpeqq)
+SPLIT(vpcmpgtb) SPLIT(vpcmpgtw) SPLIT(vpcmpgtd) SPLIT(vpcmpgtq)
+SPLIT(vphaddw) SPLIT(vphaddd) SPLIT(vphaddsw)
+SPLIT(vphsubw) SPLIT(vphsubd) SPLIT(vphsubsw)
+SPLIT(vpmaddubsw) SPLIT(vpmaddwd)
+SPLIT(vpmaxsb) SPLIT(vpmaxsw) SPLIT(vpmaxsd)
+SPLIT(vpmaxub) SPLIT(vpmaxuw) SPLIT(vpmaxud)
+SPLIT(vpminsb) SPLIT(vpminsw) SPLIT(vpminsd)
+SPLIT(vpminub) SPLIT(vpminuw) SPLIT(vpminud)
+SPLIT(vpmuldq) SPLIT(vpmuludq) SPLIT(vpmulhrsw) SPLIT(vpmulhuw) SPLIT(vpmulhw)
+SPLIT(vpmulld) SPLIT(vpmullw)
+SPLIT(vpsadbw) SPLIT(vpshufb) SPLIT(vpshufd) SPLIT(vpshufhw) SPLIT(vpshuflw)
+SPLIT(vpsignb) SPLIT(vpsignw) SPLIT(vpsignd)
+SPLIT(vpslldq) SPLIT(vpsrldq)
+SPLIT(vpunpckhbw) SPLIT(vpunpckhwd) SPLIT(vpunpckhdq) SPLIT(vpunpckhqdq)
+SPLIT(vpunpcklbw) SPLIT(vpunpcklwd) SPLIT(vpunpckldq) SPLIT(vpunpcklqdq)
+#undef SPLIT
+
+/* ---- shifts: immediate form is a plain split, xmm/m128 count is shared ---- */
+#define SHIFT(op) X(op, K_SHIFT, C_YMM, 0, 0)
+SHIFT(vpsllw) SHIFT(vpslld) SHIFT(vpsllq)
+SHIFT(vpsrlw) SHIFT(vpsrld) SHIFT(vpsrlq)
+SHIFT(vpsraw) SHIFT(vpsrad)
+#undef SHIFT
+
+X(vmpsadbw, K_MPSADBW, C_YMM, 0, 0)
+
+/* ---- sign/zero extension: p1 = source bytes consumed per 128-bit half ---- */
+X(vpmovsxbw, K_PMOVX, C_YMM, 8, 0)
+X(vpmovsxbd, K_PMOVX, C_YMM, 4, 0)
+X(vpmovsxbq, K_PMOVX, C_YMM, 2, 0)
+X(vpmovsxwd, K_PMOVX, C_YMM, 8, 0)
+X(vpmovsxwq, K_PMOVX, C_YMM, 4, 0)
+X(vpmovsxdq, K_PMOVX, C_YMM, 8, 0)
+X(vpmovzxbw, K_PMOVX, C_YMM, 8, 0)
+X(vpmovzxbd, K_PMOVX, C_YMM, 4, 0)
+X(vpmovzxbq, K_PMOVX, C_YMM, 2, 0)
+X(vpmovzxwd, K_PMOVX, C_YMM, 8, 0)
+X(vpmovzxwq, K_PMOVX, C_YMM, 4, 0)
+X(vpmovzxdq, K_PMOVX, C_YMM, 8, 0)
+
+X(vpmovmskb, K_MOVMSKB, C_YMM, 0, 0)
+X(vmovntdqa, K_MOVNTDQA, C_YMM, 0, 0)
+
+/* ---- broadcasts ---- */
+X(vpbroadcastb, K_BCAST, C_ALWAYS, 1, 0)
+X(vpbroadcastw, K_BCAST, C_ALWAYS, 2, 0)
+X(vpbroadcastd, K_BCAST, C_ALWAYS, 4, 0)
+X(vpbroadcastq, K_BCAST, C_ALWAYS, 8, 0)
+X(vbroadcastss, K_BCASTF, C_REGSRC, 4, 0)
+X(vbroadcastsd, K_BCASTF, C_REGSRC, 8, 0)
+
+/* ---- cross-lane permutes ---- */
+X(vpermq, K_PERMQ, C_ALWAYS, 0, 0)
+X(vpermpd, K_PERMQ, C_ALWAYS, 0, 0)
+X(vpermd, K_PERMD, C_ALWAYS, 0, 0)
+X(vpermps, K_PERMD, C_ALWAYS, 0, 0)
+
+/* ---- per-element variable shifts: p1 = element bytes, p2 = 128-bit opcode ---- */
+X(vpsllvd, K_VSHIFT, C_ALWAYS, 4, OP_vpslld)
+X(vpsrlvd, K_VSHIFT, C_ALWAYS, 4, OP_vpsrld)
+X(vpsravd, K_VSHIFT, C_ALWAYS, 4, OP_vpsrad)
+X(vpsllvq, K_VSHIFT, C_ALWAYS, 8, OP_vpsllq)
+X(vpsrlvq, K_VSHIFT, C_ALWAYS, 8, OP_vpsrlq)
+
+/* ---- gathers (expanded by drx, then post-processed) ---- */
+X(vgatherdps, K_GATHER, C_ALWAYS, 0, 0)
+X(vgatherdpd, K_GATHER, C_ALWAYS, 0, 0)
+X(vgatherqps, K_GATHER, C_ALWAYS, 0, 0)
+X(vgatherqpd, K_GATHER, C_ALWAYS, 0, 0)
+X(vpgatherdd, K_GATHER, C_ALWAYS, 0, 0)
+X(vpgatherdq, K_GATHER, C_ALWAYS, 0, 0)
+X(vpgatherqd, K_GATHER, C_ALWAYS, 0, 0)
+X(vpgatherqq, K_GATHER, C_ALWAYS, 0, 0)
+
+/* ---- FMA3 ---- */
+#define FMA_ONE(name, order, op, type) \
+    X(name, K_FMA, C_ALWAYS, FMA_PARAM(order, op, type), 0)
+#define FMA_ORDERS(base, sfx, op, type)             \
+    FMA_ONE(base##132##sfx, FMA_O132, op, type)     \
+    FMA_ONE(base##213##sfx, FMA_O213, op, type)     \
+    FMA_ONE(base##231##sfx, FMA_O231, op, type)
+#define FMA_FULL(base, op)             \
+    FMA_ORDERS(base, ps, op, FMA_PS)   \
+    FMA_ORDERS(base, pd, op, FMA_PD)   \
+    FMA_ORDERS(base, ss, op, FMA_SS)   \
+    FMA_ORDERS(base, sd, op, FMA_SD)
+#define FMA_PACKED(base, op)           \
+    FMA_ORDERS(base, ps, op, FMA_PS)   \
+    FMA_ORDERS(base, pd, op, FMA_PD)
+FMA_FULL(vfmadd, FMA_MADD)
+FMA_FULL(vfmsub, FMA_MSUB)
+FMA_FULL(vfnmadd, FMA_NMADD)
+FMA_FULL(vfnmsub, FMA_NMSUB)
+FMA_PACKED(vfmaddsub, FMA_MADDSUB)
+FMA_PACKED(vfmsubadd, FMA_MSUBADD)
+#undef FMA_ONE
+#undef FMA_ORDERS
+#undef FMA_FULL
+#undef FMA_PACKED
+
+/* ---- BMI1 / BMI2 / LZCNT / MOVBE / ADX ---- */
+X(andn, K_BMI, C_ALWAYS, B_ANDN, 0)
+X(bextr, K_BMI, C_ALWAYS, B_BEXTR, 0)
+X(blsi, K_BMI, C_ALWAYS, B_BLSI, 0)
+X(blsmsk, K_BMI, C_ALWAYS, B_BLSMSK, 0)
+X(blsr, K_BMI, C_ALWAYS, B_BLSR, 0)
+X(bzhi, K_BMI, C_ALWAYS, B_BZHI, 0)
+X(pdep, K_BMI, C_ALWAYS, B_PDEP, 0)
+X(pext, K_BMI, C_ALWAYS, B_PEXT, 0)
+X(mulx, K_BMI, C_ALWAYS, B_MULX, 0)
+X(rorx, K_BMI, C_ALWAYS, B_RORX, 0)
+X(sarx, K_BMI, C_ALWAYS, B_SARX, OP_sar)
+X(shlx, K_BMI, C_ALWAYS, B_SHLX, OP_shl)
+X(shrx, K_BMI, C_ALWAYS, B_SHRX, OP_shr)
+X(tzcnt, K_BMI, C_ALWAYS, B_TZCNT, 0)
+X(lzcnt, K_BMI, C_ALWAYS, B_LZCNT, 0)
+X(movbe, K_BMI, C_ALWAYS, B_MOVBE, 0)
+X(adcx, K_BMI, C_ALWAYS, B_ADCX, 0)
+X(adox, K_BMI, C_ALWAYS, B_ADOX, 0)
+
+X(cpuid, K_CPUID, C_ALWAYS, 0, 0)
+
+/* ---- missing on Ivy Bridge and NOT translated (reported by -trace_unhandled) ---- */
+#define UNSUP(op) X(op, K_UNSUPPORTED, C_ALWAYS, 0, 0)
+UNSUP(rdseed) UNSUP(xbegin) UNSUP(xend) UNSUP(xabort) UNSUP(xtest)
+UNSUP(clflushopt) UNSUP(clwb) UNSUP(rdpid)
+UNSUP(sha1msg1) UNSUP(sha1msg2) UNSUP(sha1nexte) UNSUP(sha1rnds4)
+UNSUP(sha256msg1) UNSUP(sha256msg2) UNSUP(sha256rnds2)
+UNSUP(gf2p8mulb) UNSUP(gf2p8affineqb) UNSUP(gf2p8affineinvqb)
+#undef UNSUP

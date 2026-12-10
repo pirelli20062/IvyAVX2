@@ -1,0 +1,33 @@
+# Generated builds and downloaded dependencies
+/build/
+/build-*/
+/cmake-build-*/
+/third_party/
+/prebuilt/
+/dist/
+
+# Logs, crash reports and profiling output
+*.log
+*.ldmp
+*.dmp
+core
+core.*
+/a2a-logs/
+
+# Python environments and caches
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Editor, OS and local agent/account configuration
+/.idea/
+/.vscode/
+/.agents/
+/.codex/
+/.aws/
+.DS_Store
+*~
+/.env
+/.env.*
