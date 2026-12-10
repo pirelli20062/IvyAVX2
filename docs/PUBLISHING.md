@@ -49,7 +49,7 @@ git init -b main
 Добавьте подготовленные файлы из корня проекта:
 
 ```bash
-git add .gitignore .editorconfig .github README.md CONTRIBUTING.md LICENSE NOTICE \
+git add .gitignore .editorconfig .github README.md README.ru.md CONTRIBUTING.md LICENSE NOTICE \
     CMakeLists.txt build.sh avx2_to_avx1.conf requirements-tools.txt \
     src tests bench scripts tools docs patches
 
