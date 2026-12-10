@@ -203,8 +203,8 @@ ctest --test-dir build -R '^cpuid_(spoof|mask)$' --output-on-failure
 ```
 
 Вторая команда проверяет выполнение, но не сравнивает результаты с AVX2.
-Добавлен workflow GitHub Actions для сравнительного прогона;
-до запуска на GitHub его результат неизвестен.
+Сравнительный прогон выполняется в GitHub Actions на AVX2-хосте;
+[актуальные результаты CI](https://github.com/pirelli20062/IvyAVX2/actions/workflows/ci.yml).
 
 Необязательный статический сканер ELF:
 

@@ -507,7 +507,24 @@ def gen_seq(count=400):
                    'vextracti128 xmm5, ymm2, 1', 'vextracti128 xmm6, ymm2, 0',
                    'vpmovmskb eax, ymm2', 'vpermq ymm7, ymm2, 0x4e'])
     for i in range(count):
-        body = [one() for _ in range(rnd.randrange(3, 12))]
+        raw_body = [one() for _ in range(rnd.randrange(3, 12))]
+        body = []
+        of_defined = True  # the harness supplies defined initial flags
+        for line in raw_body:
+            op = line.split()[0]
+            # LZCNT/TZCNT leave OF undefined. A later ADOX would turn a
+            # CPU-dependent flag into a GPR value, which the final CMP
+            # cannot repair. Define flags before that consumer; retain
+            # ordinary carry chains when their inputs are defined.
+            if op == 'adox' and not of_defined:
+                body.append('cmp r14, r14')
+                of_defined = True
+            body.append(line)
+            if op in ('lzcnt', 'tzcnt'):
+                of_defined = False
+            elif op in ('andn', 'bextr', 'bzhi', 'blsi', 'blsmsk', 'blsr',
+                        'add', 'adc', 'adox'):
+                of_defined = True
         # lzcnt/tzcnt/bextr/andn leave some flags undefined: end every block
         # with an instruction defining all six so the final flags compare
         body.append('cmp %s, %s' % (rnd.choice(gp), rnd.choice(gp)))
